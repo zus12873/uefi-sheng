@@ -63,7 +63,12 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   // Second DRAM bank from the SMEM usable-RAM partition table read on the tablet (entries 5 and 6:
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
   // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
-  {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // A second unit (24018RPACC, 12 GiB, OS3.0.305.0 firmware) took the same abort lower, at 0x8B9D00000, while DxeCore
+  // cleared 0x8B9D00000..0x8BB300000. Its bootloader's device tree (/memory, read on the tablet) lists
+  // 0x880000000 + 0x39D00000 and 0x8B9F00000 + 0x1E00000 here and leaves out 0x8B9D00000..0x8B9F00000 and
+  // 0x8BBD00000..0x8C0000000, so these two entries follow that list. They are right for that unit only.
+  {"DRAM bank 1 low", 0x880000000, 0x39D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"DRAM bank 1 mid", 0x8B9F00000, 0x01E00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   // Full five-GiB extent reported by the hardware SMEM partition table.
   // First four GiB reached userland; the added last GiB needs hardware validation.
   {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
