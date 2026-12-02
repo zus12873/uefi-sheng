@@ -222,12 +222,13 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Root = FdtPathOffset (Fdt, "/");
   Memory = FdtPathOffset (Fdt, "/memory");
   Res = FdtPathOffset (Fdt, "/reserved-memory");
-  // These corrections are qualified against the 8 GiB sheng layout only.
+  // Qualified against 8/12/16 GiB sheng ABL layouts (12 GiB local branch keeps Conv RAM up to 0xb00000000 for the 9 GiB window).
   if (Root < 0 || Memory < 0 || Res < 0 ||
       !ShengTwoCells (Fdt, Root, "#address-cells") || !ShengTwoCells (Fdt, Root, "#size-cells") ||
       !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return; }
   Value = FdtGetProp (Fdt, Memory, "ddr_size", &Length);
-  if (Value == NULL || Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) != 8 ||
+  UINT32 DdrSize = (Value != NULL && Length == 4) ? Fdt32ToCpu (ReadUnaligned32 (Value)) : 0;
+  if ((DdrSize != 8 && DdrSize != 12 && DdrSize != 16) ||
       !ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
       FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }
   BOOLEAN HasHighBank = FALSE;
@@ -235,8 +236,8 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
     UINT64 Base = Free[I].Base;
     UINT64 End = Free[I].End;
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
-          (Base >= 0x880000000ULL && End <= 0xa00000000ULL))) { return; }
-    if (Base == 0x8c0000000ULL && End == 0xa00000000ULL) { HasHighBank = TRUE; }
+          (Base >= 0x880000000ULL && End <= 0xc00000000ULL))) { return; }
+    if (Base <= 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
     for (UINTN J = 0; J < I; J++) {
       if (Base < Free[J].End && End > Free[J].Base) { return; }
     }
@@ -268,7 +269,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
-          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xa00000000ULL))) { return; }
+          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xc00000000ULL))) { return; }
     Inputs[I].Base &= ~SHENG_PAGE_MASK;
     Inputs[I].End = (Inputs[I].End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
     if (!ShengCut (Free, &FreeCount, Inputs[I])) { return; }
@@ -349,7 +350,8 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   }
   for (UINTN I = 0; I < FreeCount; I++) {
     UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;
-    UINT64 End = Free[I].End & ~0xfffULL;
+    UINT64 End = MIN (Free[I].End, 0xb00000000ULL) & ~0xfffULL;
+    if (Base >= End) { continue; }
     if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
   }
   mPreparedCount = Count;

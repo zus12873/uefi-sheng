@@ -9,8 +9,8 @@ import tempfile
 MM_DIR = Path(__file__).resolve().parent.parent
 
 
-def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True):
-    """Build a valid v17 FDT matching sheng 8 GiB layout."""
+def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8):
+    """Build a valid v17 FDT matching sheng 8/12/16 GiB layout."""
     strings = bytearray()
     str_off = {}
 
@@ -44,7 +44,7 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
 
     begin_node('memory')
     prop('device_type', b'memory\x00')
-    prop('ddr_size', struct.pack('>I', 8))
+    prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
     prop('reg', reg)
     end_node()
@@ -360,8 +360,46 @@ def main():
             hits = [d for d in descs2 if d.Address <= guard_base and d.Address + d.Length >= guard_base + guard_len]
             assert len(hits) == 1 and hits[0].MemoryType == RESERV and hits[0].ResourceType == MEM_RES, hits
 
+        # Case 3: 12 GiB ABL layout (ddr_size=12, bank 1 low stops at 0x8B9D00000, bank 1 mid 0x8B9F00000+0x1E00000,
+        # bank 1 high extends to 0xB00000000 for the 9 GiB window, and "Kernel" 0xA8000000+256 MiB reclaims Conv RAM).
+        mem_12g = [
+            (0x80000000, 0x80000000),
+            (0x880000000, 0x39D00000),
+            (0x8B9F00000, 0x01E00000),
+            (0x8C0000000, 0x240000000),
+        ]
+        fdt_12g = build_fdt(mem_12g, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=12)
+        descs_12g = run_case(lib, fdt_addr, fdt_12g)
+        assert len(descs_12g) < 128, f'Descriptor overflow risk: {len(descs_12g)}'
+        ram_12g = sorted([d for d in descs_12g if d.Address >= 0x80000000], key=lambda d: d.Address)
+        for i in range(len(ram_12g)):
+            assert ram_12g[i].Address % 0x1000 == 0 and ram_12g[i].Length % 0x1000 == 0
+            if i > 0:
+                prev_end = ram_12g[i - 1].Address + ram_12g[i - 1].Length
+                assert prev_end <= ram_12g[i].Address, (
+                    f'12G Overlap: {ram_12g[i-1].Name} {hex(ram_12g[i-1].Address)}..{hex(prev_end)} vs '
+                    f'{ram_12g[i].Name} {hex(ram_12g[i].Address)}')
+        assert not any(
+            d.Address <= 0x8B9D00000 < d.Address + d.Length and d.MemoryType == CONV
+            for d in ram_12g
+        ), '12 GiB map Conv RAM must not cover 0x8B9D00000'
+        assert all(
+            d.Address + d.Length <= 0xB00000000
+            for d in ram_12g if d.MemoryType == CONV
+        ), '12 GiB Conv RAM must stay <= 0xB00000000'
+        high_conv_12g = [d for d in ram_12g if d.Address >= 0x880000000 and d.MemoryType == CONV]
+        assert any(d.Address == 0x880000000 and d.Length == 0x39D00000 for d in high_conv_12g), high_conv_12g
+        assert any(d.Address == 0x8B9F00000 and d.Length == 0x01E00000 for d in high_conv_12g), high_conv_12g
+        bank1_high_conv = sum(d.Length for d in high_conv_12g if d.Address >= 0x8C0000000 and d.Address + d.Length <= 0xB00000000)
+        assert bank1_high_conv >= 0x240000000 - 0x100000, f'Expected ~9 GiB bank 1 high Conv, got {hex(bank1_high_conv)}'
+        k_slices_12g = [(d.Address, d.Address + d.Length, d.MemoryType)
+                        for d in ram_12g if d.Address < 0xB8000000 and d.Address + d.Length > 0xA8000000]
+        reclaimed_12g = sum(b - a for a, b, m in k_slices_12g if m == CONV) / (1024 * 1024)
+        assert 180.0 < reclaimed_12g < 181.5, reclaimed_12g
+
         print(f'PASS: ShengPrepareMemoryMap R1 ("Kernel" 0xA8000000+256 MiB): count={len(descs1)}/128, '
-              f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved')
+              f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved; '
+              f'12 GiB count={len(descs_12g)}/128, reclaimed={reclaimed_12g:.2f} MiB Conv, bank1_high={bank1_high_conv / (1024**3):.3f} GiB (0x8B9D00000 excluded)')
 
 
 if __name__ == '__main__':
