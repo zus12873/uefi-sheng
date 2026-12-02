@@ -9,7 +9,8 @@ import tempfile
 MM_DIR = Path(__file__).resolve().parent.parent
 
 
-def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8):
+def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8,
+              extra_memory_nodes=None, memory_node_name='memory'):
     """Build a valid v17 FDT matching sheng 8/12/16 GiB layout."""
     strings = bytearray()
     str_off = {}
@@ -42,9 +43,18 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
     prop('#address-cells', struct.pack('>I', 2))
     prop('#size-cells', struct.pack('>I', 2))
 
-    begin_node('memory')
+    for node_name, node_ranges, node_ddr in (extra_memory_nodes or []):
+        begin_node(node_name)
+        prop('device_type', b'memory\x00')
+        if node_ddr is not None:
+            prop('ddr_size', struct.pack('>I', node_ddr))
+        prop('reg', b''.join(struct.pack('>QQ', base, size) for base, size in node_ranges))
+        end_node()
+
+    begin_node(memory_node_name)
     prop('device_type', b'memory\x00')
-    prop('ddr_size', struct.pack('>I', ddr_size))
+    if ddr_size is not None:
+        prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
     prop('reg', reg)
     end_node()
@@ -397,9 +407,55 @@ def main():
         reclaimed_12g = sum(b - a for a, b, m in k_slices_12g if m == CONV) / (1024 * 1024)
         assert 180.0 < reclaimed_12g < 181.5, reclaimed_12g
 
+        # Case 4: Split 12 GiB high bank (adjacent 4 GiB + 5 GiB entries, unsorted), empty placeholder memory@a0000000
+        # node before real /memory node, absent ddr_size, 200 MiB initrd at 0xAB7FF000..0xB7FFF000, and DXE Heap prefix reserved.
+        mem_12g_split = [
+            (0x9C0000000, 0x140000000),
+            (0x80000000, 0x80000000),
+            (0x8C0000000, 0x100000000),
+            (0x8B9F00000, 0x01E00000),
+            (0x880000000, 0x39D00000),
+        ]
+        res_split = base_reserved + [('dxe_head@bab00000', [(0xBAB00000, 0x00500000)], 'okay')]
+        fdt_split = build_fdt(
+            mem_12g_split, res_split, [], 0xAB7FF000, 0xB7FFF000, mpss_disabled=True, ddr_size=None,
+            extra_memory_nodes=[('memory@a0000000', [(0xA0000000, 0)], None)],
+            memory_node_name='memory',
+        )
+        descs_split = run_case(lib, fdt_addr, fdt_split)
+        assert len(descs_split) < 128, f'Descriptor overflow risk: {len(descs_split)}'
+        ram_split = sorted([d for d in descs_split if d.Address >= 0x80000000], key=lambda d: d.Address)
+        for i in range(len(ram_split)):
+            assert ram_split[i].Address % 0x1000 == 0 and ram_split[i].Length % 0x1000 == 0
+            if i > 0:
+                assert ram_split[i - 1].Address + ram_split[i - 1].Length <= ram_split[i].Address
+        # Reserved DXE Heap prefix must NOT keep the name "DXE Heap"
+        dxe_named = [d for d in ram_split if d.Name == b'DXE Heap']
+        assert len(dxe_named) == 1 and dxe_named[0].MemoryType == CONV and dxe_named[0].Address == 0xBB000000, dxe_named
+        # 200 MiB initrd stays Reserv (AddMem), lower Kernel slice 0xA8000000..0xAB7FF000 becomes Conv,
+        # and disabled mpss_region allows PIL Reserved gap0 (0x8A800000..0x9B080000) to become Conv.
+        initrd_hits = [d for d in ram_split if d.Address <= 0xAB7FF000 and d.Address + d.Length >= 0xB7FFF000]
+        assert len(initrd_hits) == 1 and initrd_hits[0].MemoryType == RESERV and initrd_hits[0].HobOption == ADD_MEM, initrd_hits
+        assert any(d.Address <= 0xA8000000 and d.Address + d.Length >= 0xAB7FF000 and d.MemoryType == CONV for d in ram_split)
+        assert any(d.Address <= 0x8A800000 and d.Address + d.Length >= 0x9B000000 and d.MemoryType == CONV for d in ram_split)
+        high_split = sum(d.Length for d in ram_split if d.Address >= 0x8C0000000 and d.MemoryType == CONV)
+        assert high_split >= 0x240000000 - 0x100000, hex(high_split)
+
+        # Case 5: Bogus ddr_size or overlapping /memory ranges must fall back to static map (rc == 0).
+        for bad_blob in (
+            build_fdt(mem_12g, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=2),
+            build_fdt([(0x80000000, 0x50000000), (0xC0000000, 0x40000000), (0x8C0000000, 0x140000000)],
+                      base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=8),
+        ):
+            out = (Descriptor * 128)()
+            cnt = ctypes.c_uint8(0)
+            rc = lib.run_prepare_at(ctypes.c_uint64(fdt_addr), bad_blob, len(bad_blob), out, ctypes.byref(cnt))
+            assert rc == 0, f'Expected fallback rc=0 for invalid FDT, got rc={rc}'
+
         print(f'PASS: ShengPrepareMemoryMap R1 ("Kernel" 0xA8000000+256 MiB): count={len(descs1)}/128, '
               f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved; '
-              f'12 GiB count={len(descs_12g)}/128, reclaimed={reclaimed_12g:.2f} MiB Conv, bank1_high={bank1_high_conv / (1024**3):.3f} GiB (0x8B9D00000 excluded)')
+              f'12 GiB count={len(descs_12g)}/128, reclaimed={reclaimed_12g:.2f} MiB Conv, bank1_high={bank1_high_conv / (1024**3):.3f} GiB; '
+              f'12 GiB split+multi-node+200M-initrd count={len(descs_split)}/128 (0x8B9D00000 excluded)')
 
 
 if __name__ == '__main__':
