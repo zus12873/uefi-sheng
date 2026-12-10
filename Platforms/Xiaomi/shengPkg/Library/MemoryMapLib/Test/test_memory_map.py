@@ -350,6 +350,16 @@ def main():
         assert k_slices == expected, f'Mismatch:\ngot={k_slices}\nexp={expected}'
         reclaimed_mib = sum(b - a for a, b, m, _, _ in k_slices if m == CONV) / (1024 * 1024)
         assert 180.0 < reclaimed_mib < 181.5, reclaimed_mib
+        # Verify upstream PR #11 ABL-free reclaim: Display Demura gap0 (37 MiB), DBI Dump (15 MiB), and rmtfs-region@ccd00000.
+        assert any(d.Address <= 0xA3080000 and d.Address + d.Length >= 0xA5580000 and d.MemoryType == CONV for d in ram_descs), 'Display Demura gap0 not reclaimed'
+        assert any(d.Address <= 0xA6100000 and d.Address + d.Length >= 0xA7000000 and d.MemoryType == CONV for d in ram_descs), 'DBI Dump 15 MiB not reclaimed'
+        assert any(d.Address <= 0xCCD00000 and d.Address + d.Length >= 0xCCF80000 and d.MemoryType == CONV for d in ram_descs), 'rmtfs-region not reclaimed'
+        # Active /reserved-memory subrange inside Display Demura gap0 must stay Reserv.
+        demura_res = base_reserved + [('dump_display_region@a4a80000', [(0xA4A80000, 0x00400000)], 'okay')]
+        fdt_demura = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000)
+        descs_demura = run_case(lib, fdt_addr, fdt_demura)
+        dump_hits = [d for d in descs_demura if d.Address <= 0xA4A80000 and d.Address + d.Length >= 0xA4E80000]
+        assert len(dump_hits) == 1 and dump_hits[0].MemoryType == RESERV, dump_hits
 
         # Verify UEFI FD (0xA7000000..0xA8000000) and Display Reserved (0xB8000000..0xBAB00000) untouched
         uefi_descs = [d for d in ram_descs if 0xA7000000 <= d.Address < 0xA8000000]

@@ -103,6 +103,9 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
 #define SHENG_WORK_LIMIT  256
 #define SHENG_PAGE_MASK   0xfffULL
 #define SHENG_FDT_LIMIT   (16U * 1024U * 1024U)
+#ifndef SHENG_RECLAIM_ABL_FREE
+#define SHENG_RECLAIM_ABL_FREE 1
+#endif
 
 typedef struct { UINT64 Base; UINT64 End; } SHENG_RAM_RANGE;
 STATIC EFI_MEMORY_REGION_DESCRIPTOR mPrepared[SHENG_RANGE_LIMIT];
@@ -359,6 +362,13 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
       (D.Address == 0xa8000000 && AsciiStrCmp (D.Name, "Kernel") == 0) ||
+#if SHENG_RECLAIM_ABL_FREE
+      // ABL-free static carveouts (upstream PR #11): intersected with Free[] below, so active
+      // /reserved-memory subranges (e.g. dump_display_region@a4a80000) stay Reserv.
+      (D.Address == 0xa3080000 && AsciiStrCmp (D.Name, "Display Demura gap0") == 0) ||
+      (D.Address == 0xa6100000 && AsciiStrCmp (D.Name, "DBI Dump") == 0) ||
+      (MpssDisabled && D.Address == 0xccd00000 && AsciiStrCmp (D.Name, "rmtfs-region@ccd00000") == 0) ||
+#endif
       (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
     // Existing free memory is also bounded by the live bank table. In particular,
     // the stale 0xe671d000 run must not include the inaccessible firmware gap.
