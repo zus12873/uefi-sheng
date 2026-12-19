@@ -59,7 +59,8 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
 
     begin_node(memory_node_name)
     prop('device_type', b'memory\x00')
-    prop('ddr_size', struct.pack('>I', ddr_size))
+    if ddr_size is not None:
+        prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
     prop('reg', reg)
     end_node()
@@ -320,7 +321,7 @@ int run_fallback(EFI_MEMORY_REGION_DESCRIPTOR *out_desc, uint8_t *out_count) {
     san_flags = [f'-fsanitize={sanitizers}', '-fno-sanitize-recover=all'] if sanitizers else []
     subprocess.run([
 
-        'clang', '-Wall', '-Wextra', '-Werror', *san_flags, *extra_cflags,
+        'clang', '-Wall', '-Wextra', '-Werror', '-DSHENG_RD_MAILBOX_ADDR=0', *san_flags, *extra_cflags,
         '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
     ], check=True)
     return ctypes.CDLL(str(lib))
@@ -408,6 +409,8 @@ def main():
         assert not any(d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xF3800000 for d in ram_descs)
         hos3_8g = [d for d in ram_descs if d.Address == 0xF3800000 and d.Length == 0x0C000000 and d.MemoryType == RESERV]
         assert len(hos3_8g) == 1, hos3_8g
+        demura_res = base_reserved + [('dump_display_region@a4a80000', [(0xA4A80000, 0x00400000)], 'okay')]
+        fdt_demura = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000)
         # Rollback guard: SHENG_RECLAIM_ABL_FREE=0 keeps Demura/DBI/rmtfs non-Conv.
         with tempfile.TemporaryDirectory() as td_rb:
             lib_rb = compile_host(Path(td_rb), extra_cflags=('-DSHENG_RECLAIM_ABL_FREE=0',))
