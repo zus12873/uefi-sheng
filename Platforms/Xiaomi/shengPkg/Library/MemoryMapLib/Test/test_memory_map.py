@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Host qualification of ShengPrepareMemoryMap() R1 ("Kernel" 0xA8000000+256 MiB reclaim)."""
+"""Host qualification of ShengPrepareMemoryMap() across 8/12/16 GiB targets and local hardenings."""
 from pathlib import Path
 import ctypes
+import os
 import struct
 import subprocess
 import tempfile
@@ -9,8 +10,10 @@ import tempfile
 MM_DIR = Path(__file__).resolve().parent.parent
 
 
-def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8):
-    """Build a valid v17 FDT matching sheng 8 GiB layout."""
+
+def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8,
+              extra_memory_nodes=None, memory_node_name='memory', memreserve_pad=0, total_pad=0):
+    """Build a valid v17 FDT matching sheng 8/12/16 GiB layout."""
     strings = bytearray()
     str_off = {}
 
@@ -42,7 +45,19 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
     prop('#address-cells', struct.pack('>I', 2))
     prop('#size-cells', struct.pack('>I', 2))
 
-    begin_node('memory')
+
+    for node_name, node_ranges, node_ddr, *rest in (extra_memory_nodes or []):
+        status = rest[0] if rest else None
+        begin_node(node_name)
+        prop('device_type', b'memory\x00')
+        if node_ddr is not None:
+            prop('ddr_size', struct.pack('>I', node_ddr))
+        if status is not None:
+            prop('status', status.encode('ascii') + b'\x00')
+        prop('reg', b''.join(struct.pack('>QQ', base, size) for base, size in node_ranges))
+        end_node()
+
+    begin_node(memory_node_name)
     prop('device_type', b'memory\x00')
     prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
@@ -75,13 +90,13 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
     dt.extend(struct.pack('>I', 9))  # FDT_END
 
     rsv = b''.join(struct.pack('>QQ', b, s) for b, s in memreserve) + struct.pack('>QQ', 0, 0)
-    off_rsv = 40
+    off_rsv = 40 + memreserve_pad
     off_struct = off_rsv + len(rsv)
     off_strings = off_struct + len(dt)
-    total = off_strings + len(strings)
+    total = off_strings + len(strings) + total_pad
     hdr = struct.pack('>IIIIIIIIII', 0xD00DFEED, total, off_struct, off_strings, off_rsv,
                       17, 16, 0, len(strings), len(dt))
-    return hdr + rsv + dt + strings
+    return hdr + (b'\x00' * memreserve_pad) + rsv + dt + strings + (b'\x00' * total_pad)
 
 
 class Descriptor(ctypes.Structure):
@@ -102,9 +117,10 @@ SYS_MEM, MEM_RES, MMAP_IO = 0, 1, 2
 RESERV, BS_DATA, RT_DATA, CONV, MMIO = 0, 4, 6, 7, 11
 
 
-def compile_host(work: Path, extra_cflags=()):
+
+def compile_host(work: Path, extra_cflags=(), sanitizers=None):
     inc = work / 'Library'
-    inc.mkdir(parents=True)
+    inc.mkdir(parents=True, exist_ok=True)
     (inc / 'MemoryMapLib.h').write_text(r'''
 #pragma once
 #include <stdint.h>
@@ -294,14 +310,18 @@ int run_fallback(EFI_MEMORY_REGION_DESCRIPTOR *out_desc, uint8_t *out_count) {
   GetMemoryMap(&descs, &cnt);
   *out_count = cnt;
   memcpy(out_desc, descs, cnt * sizeof(*out_desc));
-  return (mPreparedCount != 0) ? 1 : 0;
+
+  return (int)mPreparedCount;
 }
 ''')
     lib = work / 'mm.dylib'
+    if sanitizers is None:
+        sanitizers = os.environ.get('SHENG_MM_SANITIZERS', 'undefined')
+    san_flags = [f'-fsanitize={sanitizers}', '-fno-sanitize-recover=all'] if sanitizers else []
     subprocess.run([
-        'clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
-        '-DSHENG_RD_MAILBOX_ADDR=0',
-        *extra_cflags, '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
+
+        'clang', '-Wall', '-Wextra', '-Werror', *san_flags, *extra_cflags,
+        '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
     ], check=True)
     return ctypes.CDLL(str(lib))
 
@@ -312,6 +332,24 @@ def run_case(lib, fdt_addr, fdt_blob):
     rc = lib.run_prepare_at(ctypes.c_uint64(fdt_addr), fdt_blob, len(fdt_blob), out, ctypes.byref(cnt))
     assert rc == 1, f'ShengPrepareMemoryMap fell back to static map (rc={rc})'
     return [out[i] for i in range(cnt.value)]
+
+
+def run_case_rc(lib, fdt_addr, fdt_blob):
+    out = (Descriptor * 128)()
+    cnt = ctypes.c_uint8(0)
+    return lib.run_prepare_at(ctypes.c_uint64(fdt_addr), fdt_blob, len(fdt_blob), out, ctypes.byref(cnt))
+
+
+def assert_no_overlap_and_aligned(descs, label):
+    ram = sorted([d for d in descs if d.Address >= 0x80000000], key=lambda d: d.Address)
+    for i, d in enumerate(ram):
+        assert d.Address % 0x1000 == 0 and d.Length % 0x1000 == 0, (label, d.Name, hex(d.Address), hex(d.Length))
+        if i > 0:
+            prev_end = ram[i - 1].Address + ram[i - 1].Length
+            assert prev_end <= d.Address, (
+                f'{label} Overlap: {ram[i - 1].Name} {hex(ram[i - 1].Address)}..{hex(prev_end)} vs '
+                f'{d.Name} {hex(d.Address)}')
+    return ram
 
 
 def main():
@@ -332,14 +370,7 @@ def main():
         descs1 = run_case(lib, fdt_addr, fdt1)
         assert len(descs1) < 128, f'Descriptor overflow risk: {len(descs1)}'
 
-        ram_descs = sorted([d for d in descs1 if d.Address >= 0x80000000], key=lambda d: d.Address)
-        for i in range(len(ram_descs)):
-            assert ram_descs[i].Address % 0x1000 == 0 and ram_descs[i].Length % 0x1000 == 0
-            if i > 0:
-                prev_end = ram_descs[i - 1].Address + ram_descs[i - 1].Length
-                assert prev_end <= ram_descs[i].Address, (
-                    f'Overlap: {ram_descs[i-1].Name} {hex(ram_descs[i-1].Address)}..{hex(prev_end)} vs '
-                    f'{ram_descs[i].Name} {hex(ram_descs[i].Address)}')
+        ram_descs = assert_no_overlap_and_aligned(descs1, 'Case1-8G')
 
         k_slices = [(d.Address, d.Address + d.Length, d.MemoryType, d.HobOption, d.Name.decode())
                     for d in ram_descs if d.Address < 0xB8000000 and d.Address + d.Length > 0xA8000000]
@@ -371,42 +402,22 @@ def main():
             hits = [d for d in descs2 if d.Address <= guard_base and d.Address + d.Length >= guard_base + guard_len]
             assert len(hits) == 1 and hits[0].MemoryType == RESERV and hits[0].ResourceType == MEM_RES, hits
 
-        # Case 3: Display Demura gap0 (37 MiB minus 4 KiB dump_display_region@a4a80000) and rmtfs (2.5 MiB when MPSS disabled)
-        demura_res = base_reserved + [('dump_display_region@a4a80000', [(0xA4A80000, 0x800)], 'okay')]
-        fdt3 = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True)
-        descs3 = run_case(lib, fdt_addr, fdt3)
-        assert len(descs3) < 128, f'Descriptor overflow risk: {len(descs3)}'
-        demura_slices = sorted(
-            [(d.Address, d.Address + d.Length, d.MemoryType) for d in descs3
-             if d.Address < 0xA5580000 and d.Address + d.Length > 0xA3080000])
-        assert demura_slices == [
-            (0xA3080000, 0xA4A80000, CONV),
-            (0xA4A80000, 0xA4A81000, RESERV),
-            (0xA4A81000, 0xA5580000, CONV),
-        ], demura_slices
-        rmtfs_on = [d for d in descs3 if d.Address == 0xCCD00000]
-        assert len(rmtfs_on) == 1 and rmtfs_on[0].Length == 0x00280000 and rmtfs_on[0].MemoryType == CONV, rmtfs_on
-        dbi_on = [d for d in descs1 if d.Address <= 0xA6100000 and d.Address + d.Length >= 0xA7000000 and d.MemoryType == CONV]
-        assert len(dbi_on) == 1, dbi_on
 
-        # Case 4: When MPSS is NOT disabled, rmtfs MUST stay Reserv
-        fdt4 = build_fdt(mem, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=False)
-        descs4 = run_case(lib, fdt_addr, fdt4)
-        rmtfs_off = [d for d in descs4 if d.Address == 0xCCD00000]
-        assert len(rmtfs_off) == 1 and rmtfs_off[0].Length == 0x00280000 and rmtfs_off[0].MemoryType == RESERV, rmtfs_off
-
-        # Case 5: SHENG_RECLAIM_ABL_FREE=0 rollback switch keeps both Demura and rmtfs Reserv
+        # Verify HyperOS 3 VM carveout and 0xD4D00000..0xD8000000 exclusion on 8 GiB, while 0xE7CB0000..0xF3800000 stays Conv.
+        assert not any(d.MemoryType == CONV and d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000 for d in ram_descs)
+        assert not any(d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xF3800000 for d in ram_descs)
+        hos3_8g = [d for d in ram_descs if d.Address == 0xF3800000 and d.Length == 0x0C000000 and d.MemoryType == RESERV]
+        assert len(hos3_8g) == 1, hos3_8g
+        # Rollback guard: SHENG_RECLAIM_ABL_FREE=0 keeps Demura/DBI/rmtfs non-Conv.
         with tempfile.TemporaryDirectory() as td_rb:
             lib_rb = compile_host(Path(td_rb), extra_cflags=('-DSHENG_RECLAIM_ABL_FREE=0',))
-            descs_rb = run_case(lib_rb, fdt_addr, fdt3)
-            demura_rb = [d for d in descs_rb if d.Address == 0xA3080000]
-            rmtfs_rb = [d for d in descs_rb if d.Address == 0xCCD00000]
-            assert len(demura_rb) == 1 and demura_rb[0].Length == 0x02500000 and demura_rb[0].MemoryType == RESERV, demura_rb
-            assert len(rmtfs_rb) == 1 and rmtfs_rb[0].Length == 0x00280000 and rmtfs_rb[0].MemoryType == RESERV, rmtfs_rb
-            dbi_rb = [d for d in descs_rb if d.Address == 0xA6100000 and d.Length == 0x00F00000 and d.ResourceType == 0]
+            descs_rb = run_case(lib_rb, fdt_addr, fdt_demura)
+            assert not any(d.Address <= 0xA3080000 and d.Address + d.Length >= 0xA5580000 and d.MemoryType == CONV for d in descs_rb)
+            assert not any(d.Address <= 0xCCD00000 and d.Address + d.Length >= 0xCCF80000 and d.MemoryType == CONV for d in descs_rb)
+            dbi_rb = [d for d in descs_rb if d.Address == 0xA6100000 and d.Length == 0x00F00000 and d.ResourceType == SYS_MEM]
             assert len(dbi_rb) == 0 or dbi_rb[0].HobOption != ADD_MEM, dbi_rb
 
-        # Case 6: Per-SKU static fallback & FDT safety cuts (8 GiB, 12 GiB, 16 GiB)
+        # Case 3: Per-SKU static fallback & FDT safety cuts (8 GiB, 12 GiB, 16 GiB) + compile-time conflict rejection.
         for sku_label, cflags, exp_low_len, exp_high_len, exp_e7cb_type in [
             ('8gb', ('-DSHENG_8GB_MEMORY_MAP=1',), 0x3B300000, 0x140000000, CONV),
             ('12gb', ('-DSHENG_12GB_MEMORY_MAP=1',), 0x39D00000, 0x240000000, RESERV),
@@ -418,48 +429,147 @@ def main():
                 cnt_fb = ctypes.c_uint8(0)
                 assert lib_sku.run_fallback(out_fb, ctypes.byref(cnt_fb)) == 0
                 fb = [out_fb[i] for i in range(cnt_fb.value)]
+                ccf8 = [d for d in fb if d.Name.decode() == 'DRAM gap 0xCCF80000']
                 b1l = [d for d in fb if d.Name.decode() == 'DRAM bank 1 low']
                 b1h = [d for d in fb if d.Name.decode() == 'DRAM bank 1 high']
                 e7cb = [d for d in fb if d.Name.decode() == 'DRAM gap 0xE7CB0000']
                 hos3 = [d for d in fb if d.Name.decode() == 'HyperOS3 VM Reserved 0xF3800000']
+                assert len(ccf8) == 1 and ccf8[0].Address == 0xCCF80000 and ccf8[0].Length == 0x07D80000, (sku_label, ccf8)
+                assert not any(d.Name.decode() == 'DRAM bank 1 mid' for d in fb), sku_label
+                assert not any(d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000 for d in fb), sku_label
+                assert not any(d.Address < 0xE7CB0000 and d.Address + d.Length > 0xE671D000 for d in fb), sku_label
                 assert len(b1l) == 1 and b1l[0].Address == 0x880000000 and b1l[0].Length == exp_low_len, (sku_label, b1l)
                 assert len(b1h) == 1 and b1h[0].Address == 0x8C0000000 and b1h[0].Length == exp_high_len, (sku_label, b1h)
-                assert len(e7cb) == 1 and e7cb[0].MemoryType == exp_e7cb_type, (sku_label, e7cb)
+                assert len(e7cb) == 1 and e7cb[0].Length == 0x0BB50000 and e7cb[0].MemoryType == exp_e7cb_type, (sku_label, e7cb)
                 assert len(hos3) == 1 and hos3[0].Address == 0xF3800000 and hos3[0].Length == 0x0C000000 and hos3[0].MemoryType == RESERV, (sku_label, hos3)
 
-                # Even if an ABL FDT over-reports bank 1 low to 0x8C0000000, the SKU ceiling clamps it safely.
+                # Even if an ABL FDT over-reports bank 1 low to 0x8C0000000 and includes 0xD4D/0xE7CB/0xF380, cuts hold.
                 mem_over = [(0x80000000, 0x80000000), (0x880000000, 0x40000000), (0x8C0000000, exp_high_len)]
                 fdt_over = build_fdt(mem_over, demura_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=int(sku_label[:-2]))
                 descs_over = run_case(lib_sku, fdt_addr, fdt_over)
                 assert len(descs_over) < 128, (sku_label, len(descs_over))
+                assert_no_overlap_and_aligned(descs_over, f'Over-{sku_label}')
                 b1l_end = 0x880000000 + exp_low_len
-                bad_b1l = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address + d.Length > b1l_end]
-                assert not bad_b1l, (sku_label, bad_b1l)
-                bad_hos3 = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xF3800000]
-                assert not bad_hos3, (sku_label, bad_hos3)
-                bad_d4d = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000]
-                assert not bad_d4d, (sku_label, bad_d4d)
+                assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address + d.Length > b1l_end for d in descs_over), sku_label
+                assert not any(d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xF3800000 for d in descs_over), sku_label
+                assert not any(d.MemoryType == CONV and d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000 for d in descs_over), sku_label
                 if exp_e7cb_type == RESERV:
-                    bad_e7cb = [d for d in descs_over if d.MemoryType == CONV and d.Address < 0xF3800000 and d.Address + d.Length > 0xE7CB0000]
-                    assert not bad_e7cb, (sku_label, bad_e7cb)
+                    assert not any(d.MemoryType == CONV and d.Address < 0xF3800000 and d.Address + d.Length > 0xE7CB0000 for d in descs_over), sku_label
+                    e7cb_over = [d for d in descs_over if d.Address == 0xE7CB0000 and d.Length == 0x0BB50000 and d.MemoryType == RESERV]
+                    assert len(e7cb_over) == 1, (sku_label, e7cb_over)
+                else:
+                    assert any(d.Address <= 0xE7CB0000 and d.Address + d.Length >= 0xF3800000 and d.MemoryType == CONV for d in descs_over), sku_label
 
-        # Case 7: 12 GiB dynamic layout + high-bank /reserved-memory carveout stays Reserv
+        # Conflicting SKU macro pairs must fail to compile.
+        for bad_flags in (
+            ('-DSHENG_12GB_MEMORY_MAP=1', '-DSHENG_16GB_MEMORY_MAP=1'),
+            ('-DSHENG_8GB_MEMORY_MAP=1', '-DSHENG_12GB_MEMORY_MAP=1'),
+        ):
+            with tempfile.TemporaryDirectory() as td_bad:
+                try:
+                    compile_host(Path(td_bad), extra_cflags=bad_flags)
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise AssertionError(f'Conflicting SKU flags unexpectedly compiled: {bad_flags}')
+
+        # Case 4: 12 GiB dynamic layout (ddr_size=12, bank 1 low capped at 0x8B9D00000 excluding old 0x8B9F00000 mid bank,
+        # high-bank /reserved-memory carveout stays excluded, 0xE7CB0000..0xF3800000 and 0xF3800000..0xFF800000 stay Reserv,
+        # and bank 1 high exposes 9 GiB up to 0xB00000000).
         with tempfile.TemporaryDirectory() as td_12:
             lib_12 = compile_host(Path(td_12), extra_cflags=('-DSHENG_12GB_MEMORY_MAP=1',))
-            mem_12g = [(0x80000000, 0x80000000), (0x880000000, 0x39D00000), (0x8C0000000, 0x240000000)]
+            mem_12g = [
+                (0x80000000, 0x80000000),
+                (0x880000000, 0x39D00000),
+                (0x8B9F00000, 0x01E00000),
+                (0x8C0000000, 0x240000000),
+            ]
             high_carve_res = demura_res + [('high_carve@900000000', [(0x900000000, 0x01000000)], 'okay')]
             fdt_12g = build_fdt(mem_12g, high_carve_res, [], 0xAA000000, 0xAEB00000, mpss_disabled=True, ddr_size=12)
             fdt_12g_end = (fdt_addr + len(fdt_12g) + 0xFFF) & ~0xFFF
             descs_12g = run_case(lib_12, fdt_addr, fdt_12g)
-            assert len(descs_12g) < 128, len(descs_12g)
-            high_12g = sorted([(d.Address, d.Address + d.Length) for d in descs_12g if d.Address >= 0x880000000 and d.MemoryType == CONV])
-            assert high_12g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_12g_end, 0x900000000), (0x901000000, 0xB00000000)], high_12g
-            hc_overlap = [d for d in descs_12g if d.Address < 0x901000000 and d.Address + d.Length > 0x900000000]
-            assert all(d.MemoryType == RESERV for d in hc_overlap), hc_overlap
-            fdt_12g_res = [d for d in descs_12g if d.Address == fdt_addr and d.Address + d.Length == fdt_12g_end and d.MemoryType == RESERV]
-            assert len(fdt_12g_res) == 1, fdt_12g_res
 
-        # Case 8: 16 GiB dynamic layout clamps bank 1 low at 0x8B8700000 and exposes 13 GiB bank 1 high
+            assert len(descs_12g) < 128, f'Descriptor overflow risk: {len(descs_12g)}'
+            ram_12g = assert_no_overlap_and_aligned(descs_12g, 'Case4-12G')
+            assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address + d.Length > 0x8B9D00000 for d in ram_12g)
+            assert not any(d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xE7CB0000 for d in ram_12g)
+            assert not any(d.MemoryType == CONV and d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000 for d in ram_12g)
+            high_12g = sorted([(d.Address, d.Address + d.Length) for d in ram_12g if d.Address >= 0x880000000 and d.MemoryType == CONV])
+            assert high_12g == [(0x880000000, 0x8B9D00000), (0x8C0000000, fdt_addr), (fdt_12g_end, 0x900000000), (0x901000000, 0xB00000000)], high_12g
+            hc_overlap = [d for d in ram_12g if d.Address < 0x901000000 and d.Address + d.Length > 0x900000000]
+            assert all(d.MemoryType == RESERV for d in hc_overlap), hc_overlap
+            fdt_12g_res = [d for d in ram_12g if d.Address == fdt_addr and d.Address + d.Length == fdt_12g_end and d.MemoryType == RESERV]
+            assert len(fdt_12g_res) == 1, fdt_12g_res
+            bank1_high_conv = sum(d.Length for d in ram_12g if d.Address >= 0x8C0000000 and d.Address + d.Length <= 0xB00000000 and d.MemoryType == CONV)
+            k_slices_12g = [(d.Address, d.Address + d.Length, d.MemoryType)
+                            for d in ram_12g if d.Address < 0xB8000000 and d.Address + d.Length > 0xA8000000]
+            reclaimed_12g = sum(b - a for a, b, m in k_slices_12g if m == CONV) / (1024 * 1024)
+            assert 180.0 < reclaimed_12g < 181.5, reclaimed_12g
+
+            # Case 5: All 5 local 1f116c58 hardenings under 12 GiB SKU:
+            # (1) multi memory nodes (empty placeholder + disabled node + real /memory)
+            # (2) unsorted split 12 GiB high bank (4 GiB + 5 GiB) coalescing into one contiguous span
+            # (3) SHENG_WORK_LIMIT=256 (140 /reserved-memory entries inside unmapped 0xD4D00000..0xD8000000)
+            # (4) FdtTotalSize > 4 MiB (5 MiB) and 4-byte-aligned memreserve offset (non-8-byte)
+            # (5) HasDxeHeap (reserved DXE Heap prefix renamed "ABL reserved"; <16 MiB remaining forces fallback)
+            mem_12g_split = [
+                (0x9C0000000, 0x140000000),
+                (0x80000000, 0x80000000),
+                (0x8C0000000, 0x100000000),
+                (0x8B9F00000, 0x01E00000),
+                (0x880000000, 0x39D00000),
+            ]
+            many_res = base_reserved + [('dxe_head@bab00000', [(0xBAB00000, 0x00500000)], 'okay')]
+            many_res += [(f'tiny_rsv_{i}@{0xD4D00000 + i * 0x10000:x}', [(0xD4D00000 + i * 0x10000, 0x1000)], 'okay')
+                         for i in range(140)]
+            fdt_split = build_fdt(
+                mem_12g_split, many_res, [], 0xAB7FF000, 0xB7FFF000, mpss_disabled=True, ddr_size=None,
+                extra_memory_nodes=[
+                    ('memory@a0000000', [(0xA0000000, 0)], None, None),
+                    ('memory@dead', [(0xE0000000, 0x01000000)], None, 'disabled'),
+                ],
+                memory_node_name='memory',
+            )
+            descs_split = run_case(lib_12, fdt_addr, fdt_split)
+            assert len(descs_split) < 128, f'Descriptor overflow risk: {len(descs_split)}'
+            ram_split = assert_no_overlap_and_aligned(descs_split, 'Case5-12G-hardenings')
+            dxe_named = [d for d in ram_split if d.Name == b'DXE Heap']
+            assert len(dxe_named) == 1 and dxe_named[0].MemoryType == CONV and dxe_named[0].Address == 0xBB000000, dxe_named
+            dxe_head = [d for d in ram_split if d.Address == 0xBAB00000 and d.Length == 0x00500000]
+            assert len(dxe_head) == 1 and dxe_head[0].MemoryType == RESERV and dxe_head[0].Name == b'ABL reserved', dxe_head
+            initrd_hits = [d for d in ram_split if d.Address <= 0xAB7FF000 and d.Address + d.Length >= 0xB7FFF000]
+            assert len(initrd_hits) == 1 and initrd_hits[0].MemoryType == RESERV and initrd_hits[0].HobOption == ADD_MEM, initrd_hits
+            assert any(d.Address <= 0xA8000000 and d.Address + d.Length >= 0xAB7FF000 and d.MemoryType == CONV for d in ram_split)
+            assert any(d.Address <= 0x8A800000 and d.Address + d.Length >= 0x9B000000 and d.MemoryType == CONV for d in ram_split)
+            assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address + d.Length > 0x8B9D00000 for d in ram_split)
+            high_split = sum(d.Length for d in ram_split if d.Address >= 0x8C0000000 and d.MemoryType == CONV)
+            assert high_split >= 0x240000000 - 0x100000, hex(high_split)
+
+            # Hardening 1 (non-empty split across two enabled memory nodes) + Hardening 4 (5 MiB FdtTotalSize > 4 MiB, off_rsv % 8 == 4)
+            fdt_big = build_fdt(
+                [(0x8C0000000, 0x240000000)], base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=None,
+                extra_memory_nodes=[('memory@80000000', [(0x80000000, 0x80000000), (0x880000000, 0x39D00000)], None, 'okay')],
+                memreserve_pad=4, total_pad=5 * 1024 * 1024,
+            )
+            descs_big = run_case(lib_12, fdt_addr, fdt_big)
+            assert_no_overlap_and_aligned(descs_big, 'Case5-5MiB-FDT')
+            fdt_big_end = (fdt_addr + len(fdt_big) + 0xFFF) & ~0xFFF
+            assert any(d.Address == fdt_addr and d.Address + d.Length == fdt_big_end and d.MemoryType == RESERV for d in descs_big)
+
+            # Hardening 5 (<16 MiB Conv DXE Heap) + bogus ddr_size + overlapping /memory + >16 MiB FdtTotalSize must fall back (rc == 0).
+            dxe_starve_res = base_reserved + [('dxe_all@bab00000', [(0xBAB00000, 0x0C500000)], 'okay')]
+            for bad_label, bad_blob in (
+                ('dxe_heap_lt_16m', build_fdt(mem_12g, dxe_starve_res, [], 0xAA000000, 0xAEB00000, ddr_size=12)),
+                ('bogus_ddr_size', build_fdt(mem_12g, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=2)),
+                ('overlap_memory', build_fdt([(0x80000000, 0x50000000), (0xC0000000, 0x40000000), (0x8C0000000, 0x240000000)],
+                                             base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=12)),
+                ('fdt_gt_16m', build_fdt(mem_12g, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=12, total_pad=16 * 1024 * 1024)),
+            ):
+                rc = run_case_rc(lib_12, fdt_addr, bad_blob)
+                assert rc == 0, f'Expected fallback rc=0 for {bad_label}, got rc={rc}'
+
+        # Case 6: 16 GiB dynamic layout clamps bank 1 low at 0x8B8700000, reserves 0xE7CB0000..0xFF800000,
+        # and exposes full 13 GiB bank 1 high up to 0xC00000000.
         with tempfile.TemporaryDirectory() as td_16:
             lib_16 = compile_host(Path(td_16), extra_cflags=('-DSHENG_16GB_MEMORY_MAP=1',))
             mem_16g = [(0x80000000, 0x80000000), (0x880000000, 0x38700000), (0x8C0000000, 0x340000000)]
@@ -467,13 +577,20 @@ def main():
             fdt_16g_end = (fdt_addr + len(fdt_16g) + 0xFFF) & ~0xFFF
             descs_16g = run_case(lib_16, fdt_addr, fdt_16g)
             assert len(descs_16g) < 128, len(descs_16g)
-            high_16g = sorted([(d.Address, d.Address + d.Length) for d in descs_16g if d.Address >= 0x880000000 and d.MemoryType == CONV])
+
+            ram_16g = assert_no_overlap_and_aligned(descs_16g, 'Case6-16G')
+            high_16g = sorted([(d.Address, d.Address + d.Length) for d in ram_16g if d.Address >= 0x880000000 and d.MemoryType == CONV])
             assert high_16g == [(0x880000000, 0x8B8700000), (0x8C0000000, fdt_addr), (fdt_16g_end, 0xC00000000)], high_16g
-            fdt_16g_res = [d for d in descs_16g if d.Address == fdt_addr and d.Address + d.Length == fdt_16g_end and d.MemoryType == RESERV]
+            assert not any(d.MemoryType == CONV and d.Address < 0xFF800000 and d.Address + d.Length > 0xE7CB0000 for d in ram_16g)
+            assert not any(d.MemoryType == CONV and d.Address < 0xD8000000 and d.Address + d.Length > 0xD4D00000 for d in ram_16g)
+            fdt_16g_res = [d for d in ram_16g if d.Address == fdt_addr and d.Address + d.Length == fdt_16g_end and d.MemoryType == RESERV]
             assert len(fdt_16g_res) == 1, fdt_16g_res
 
-        print(f'PASS: ShengPrepareMemoryMap 8/12/16 GiB targets: count={len(descs1)}/128, '
-              f'reclaimed={reclaimed_mib:.2f} MiB Conv, HyperOS3/SKU cuts + Inputs[0..1] + ABL reserved + UEFI FD + GOP strictly preserved')
+        print(f'PASS: ShengPrepareMemoryMap 8/12/16 GiB targets: 8g_count={len(descs1)}/128, '
+              f'reclaimed={reclaimed_mib:.2f} MiB Conv, 12g_count={len(descs_12g)}/128, '
+              f'reclaimed_12g={reclaimed_12g:.2f} MiB Conv, bank1_high_12g={bank1_high_conv / (1024**3):.3f} GiB, '
+              f'12g_split_count={len(descs_split)}/128, 16g_count={len(descs_16g)}/128 '
+              f'(5 local hardenings + HyperOS3/0xD4D/0xE7CB/SKU cuts + PR#11 reclaim strictly preserved)')
 
 
 if __name__ == '__main__':

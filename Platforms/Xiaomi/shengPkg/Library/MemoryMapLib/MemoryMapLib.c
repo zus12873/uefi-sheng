@@ -11,6 +11,10 @@
 #error "Select only one of SHENG_12GB_MEMORY_MAP or SHENG_16GB_MEMORY_MAP"
 #endif
 
+#if defined(SHENG_8GB_MEMORY_MAP) && (defined(SHENG_12GB_MEMORY_MAP) || defined(SHENG_16GB_MEMORY_MAP))
+#error "Select only one of SHENG_8GB_MEMORY_MAP, SHENG_12GB_MEMORY_MAP, or SHENG_16GB_MEMORY_MAP"
+#endif
+
 // Per-SKU static fallback extents and hardware SEA hole ceilings matching SharkyWoA/UEFI-sheng:
 //   8 GiB:  bank 1 low ends at 0x8BB300000, bank 1 high 5 GiB (0x8C0000000..0xA00000000), 0xE7CB0000 Conv
 //   12 GiB: bank 1 low ends at 0x8B9D00000, bank 1 high 9 GiB (0x8C0000000..0xB00000000), 0xE7CB0000 Reserv
@@ -93,6 +97,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x0BB50000, SHENG_E7CB_DESC},
   {"HyperOS3 VM Reserved 0xF3800000", 0xF3800000, 0x0C000000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   // Second DRAM bank extents match the selected 8/12/16 GiB target (SHENG_RAM_GB).
+
+  // DxeCore aborted clearing 0x8BB300000 (8 GiB) / 0x8B9D00000 (12 GiB) / 0x8B8700000 (16 GiB).
   {"DRAM bank 1 low", 0x880000000, SHENG_BANK1_LOW_SIZE, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"DRAM bank 1 high", 0x8C0000000, SHENG_BANK1_HIGH_SIZE, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
@@ -319,13 +325,14 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   // HyperOS 3 Gunyah VM 0xF3800000..0xFF800000, 12/16 GiB 0xE7CB0000..0xF3800000),
   // the per-SKU bank-1-low SEA ceiling (0x8BB3/0x8B9D/0x8B87..0x8C0000000), and both
   // ABL handoff inputs strictly out of DXE/OS allocations.
-  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
+
+  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}, SHENG_WORK_LIMIT) ||
 #if SHENG_RESERVE_E7CB_GAP
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xe7cb0000ULL, 0xf3800000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xe7cb0000ULL, 0xf3800000ULL}, SHENG_WORK_LIMIT) ||
 #endif
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_BANK1_LOW_END, 0x8c0000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_BANK1_LOW_END, 0x8c0000000ULL}, SHENG_WORK_LIMIT) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
@@ -416,14 +423,16 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
       if (!ShengAppend (Held, Missing[J].Base, Missing[J].End, &Count)) { return; }
     }
   }
-  // Add bank fragments omitted by the static map, including the 30 MiB high run.
+  // Add bank fragments omitted by the static map (including dynamically derived high-bank DRAM).
   for (UINTN I = 0; I < Count; I++) {
     if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,
         mPrepared[I].Address + mPrepared[I].Length})) { return; }
   }
   for (UINTN I = 0; I < FreeCount; I++) {
     UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;
-    UINT64 End = Free[I].End & ~0xfffULL;
+
+    UINT64 End = MIN (Free[I].End, 0xc00000000ULL) & ~0xfffULL;
+    if (Base >= End) { continue; }
     if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
   }
   mPreparedCount = Count;
